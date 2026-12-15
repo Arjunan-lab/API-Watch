@@ -1,0 +1,215 @@
+Now I have a thorough understanding of the codebase. Let me provide my analysis.
+
+---
+Incident Detection & Recovery Mechanism Analysis
+System Overview
+The incident state machine lives in server/src/services/incident.service.js (transition function). It tracks:
+- Monitor document: failures, successes, incidentOpen, failureStartedAt, status
+- Incident document: status (open/resolved), failedChecks, startedAt, confirmedAt, resolvedAt, lastFailureAt
+- Check documents: Immutable log with runId (unique), ok, slow, status, outcome
+The scheduler (scheduler.service.js) runs checks via runOnce() → persist() (transaction) → commit() → transition().
+
+---
+Scenario-by-Scenario Analysis
+---
+Genuine Logical Errors & Missing Edge Cases
+1. Transaction retry catches permanent errors (incident.service.js:88-99)
+```
+javascriptfor (let attempt = 0; ; attempt++) {
+  try {
+    return await mongoose.connection.transaction(...)
+  } catch (error) {
+    if (attempt === 2) throw error
+    await wait(100 * 2 ** attempt)
+  }
+}
+```
+Problem: Retries on all errors including MongoServerError (duplicate key E11000), validation errors, etc. Wastes 700ms on permanent failures.
+Fix: Only retry on transient errors (ECONNREFUSED, ETIMEDOUT, MongoNetworkError, WriteConcernError, TransactionAborted).
+2. No handling for incident document / monitor flag drift
+If Incident document is manually deleted but Monitor.incidentOpen=true:
+- Next check: transition sees incidentOpen=true, doesn't try to open
+- commit tries to updateOne({ monitorId, status: 'open' }) → matchedCount=0 → throws 'Open incident missing'
+- Transaction retries 3×, then fails permanently
+- Monitor stuck unable to record checks
+Fix: In commit, if update.matchedCount !== 1 and action !== 'resolve', create the incident document (idempotent repair). Or detect drift and sync.
+3. Slow response during recovery shows "recovering" not "degraded"
+transition line 15-23:
+```
+javascriptconst status = incidentOpen
+  ? check.ok ? 'recovering' : 'down'
+  : !check.ok ? 'unstable' : check.slow ? 'degraded' : 'operational'
+```
+When incidentOpen=true and check.ok=true and check.slow=true, status is 'recovering'. The degraded signal is lost until resolution. This hides performance degradation during recovery.
+
+Fix: Consider 'recovering_degraded' or include latency in Check document for analytics.
+4. Archive during open incident leaves orphaned incident (routes/monitors.js:124-126)
+```
+javascript} else if (action === 'archive') {
+  await Pause.updateOne({ monitorId: _id, endedAt: null }, { endedAt: now }, { session })
+  m.set({ enabled: false, archivedAt: now, status: 'paused' })
+}
+```
+Archiving sets enabled=false but does not resolve the incident. The incident stays open forever with no monitor to resolve it.
+
+Fix: Either (a) auto-resolve incident on archive, (b) block archive while incident open, or (c) keep incident open but exclude from active dashboards.
+5. Pause/Resume resets successes but not failureStartedAt during incident
+routes/monitors.js:116-123:
+```
+javascriptm.set({ enabled: true, pausedAt: null, nextCheckAt: now, successes: 0, status: m.incidentOpen ? 'down' : 'unknown' })
+if (!m.incidentOpen) m.set({ failures: 0, failureStartedAt: null })
+```
+If incident is open, failureStartedAt is preserved (correct). But what if pause happened during recovery (successes=1)? On resume, successes=0, so need two fresh successes. This is correct but worth documenting.
+6. Scheduler backoff lost on restart (scheduler.service.js:11, 90, 113)
+backoff Map is in-memory. On restart, monitors that were backing off (15s after error) are immediately eligible if nextCheckAt ≤ now. Could cause thundering herd if many monitors failed simultaneously.
+
+Fix: Persist backoff to Monitor document (backoffUntil field) or accept as minor.
+7. No test coverage for transaction failure, pause/resume, archive, restart
+core.test.js only tests transition pure function. No integration tests for:
+- Transaction retry/exhaustion
+- Pause/resume during incident/recovery
+- Archive with open incident
+- Server restart simulation (reload Monitor from DB)
+- Duplicate incident race (two concurrent checks both trying to open)
+8. Run ID idempotency only works for exact duplicate submissions
+commit line 29-30:
+```
+javascriptconst prior = await Check.findOne({ runId: observation.runId }).session(session).lean()
+if (prior) return prior
+```
+But runOnce generates randomUUID() per call (line 77). Retries from scheduler (backoff) or client get new runIds. Idempotency only helps if same observation object is submitted twice.
+
+---
+Proposed Improvements
+---
+Automated Test Cases to Add
+```
+javascript// server/tests/incident.integration.test.js (new file)
+import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { persist } from '../src/services/incident.service.js'
+import { Monitor, Check, Incident } from '../src/models/index.js'
+import mongoose from 'mongoose'
+
+describe('Incident lifecycle integration', () => {
+  let monitor
+
+  beforeEach(async () => {
+    await Monitor.deleteMany({})
+    await Check.deleteMany({})
+    await Incident.deleteMany({})
+    monitor = await Monitor.create({
+      userId: new mongoose.Types.ObjectId(),
+      targetId: 'test',
+      endpoint: 'https://example.com/health',
+      interval: 60,
+      timeoutMs: 5000,
+      slowThresholdMs: 1000,
+      expectedStatus: 200,
+      enabled: true,
+      status: 'unknown',
+      failures: 0,
+      successes: 0,
+      incidentOpen: false,
+      nextCheckAt: new Date(),
+    })
+  })
+
+  it('opens incident on 3rd consecutive failure', async () => {
+    for (let i = 0; i < 3; i++) {
+      await persist(monitor, { ok: false, errorType: 'Timeout', checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: null, slow: false, source: 'scheduled' })
+      monitor = await Monitor.findById(monitor._id).lean()
+    }
+    expect(monitor.incidentOpen).toBe(true)
+    expect(monitor.status).toBe('down')
+    const incident = await Incident.findOne({ monitorId: monitor._id, status: 'open' })
+    expect(incident).not.toBeNull()
+    expect(incident.failedChecks).toBe(3)
+  })
+
+  it('resolves incident after 2 consecutive successes', async () => {
+    // First open incident
+    for (let i = 0; i < 3; i++) {
+      await persist(monitor, { ok: false, errorType: 'Timeout', checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: null, slow: false, source: 'scheduled' })
+      monitor = await Monitor.findById(monitor._id).lean()
+    }
+    // Then 2 successes
+    await persist(monitor, { ok: true, checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: 200, slow: false, errorType: null, source: 'scheduled' })
+    await persist(monitor, { ok: true, checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: 200, slow: false, errorType: null, source: 'scheduled' })
+    monitor = await Monitor.findById(monitor._id).lean()
+    expect(monitor.incidentOpen).toBe(false)
+    expect(monitor.status).toBe('operational')
+    const incident = await Incident.findOne({ monitorId: monitor._id, status: 'resolved' })
+    expect(incident).not.toBeNull()
+  })
+
+  it('failure during recovery resets successes and stays down', async () => {
+    for (let i = 0; i < 3; i++) await persist(monitor, { ok: false, errorType: 'Timeout', checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: null, slow: false, source: 'scheduled' })
+    await persist(monitor, { ok: true, checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: 200, slow: false, errorType: null, source: 'scheduled' })
+    monitor = await Monitor.findById(monitor._id).lean()
+    expect(monitor.status).toBe('recovering')
+    await persist(monitor, { ok: false, errorType: 'Timeout', checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: null, slow: false, source: 'scheduled' })
+    monitor = await Monitor.findById(monitor._id).lean()
+    expect(monitor.successes).toBe(0)
+    expect(monitor.status).toBe('down')
+  })
+
+  it('pause/resume preserves incident and resets successes', async () => {
+    for (let i = 0; i < 3; i++) await persist(monitor, { ok: false, errorType: 'Timeout', checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: null, slow: false, source: 'scheduled' })
+    // Simulate pause
+    await Monitor.updateOne({ _id: monitor._id }, { enabled: false, pausedAt: new Date(), status: 'paused' })
+    monitor = await Monitor.findById(monitor._id).lean()
+    expect(monitor.incidentOpen).toBe(true)
+    // Simulate resume
+    await Monitor.updateOne({ _id: monitor._id }, { enabled: true, pausedAt: null, nextCheckAt: new Date(), successes: 0, status: 'down' })
+    monitor = await Monitor.findById(monitor._id).lean()
+    await persist(monitor, { ok: true, checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: 200, slow: false, errorType: null, source: 'scheduled' })
+    monitor = await Monitor.findById(monitor._id).lean()
+    expect(monitor.successes).toBe(1)
+    expect(monitor.status).toBe('recovering')
+  })
+
+  it('archive with open incident returns 409 (or resolves)', async () => {
+    for (let i = 0; i < 3; i++) await persist(monitor, { ok: false, errorType: 'Timeout', checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: null, slow: false, source: 'scheduled' })
+    // This should either throw or resolve incident
+    await expect(
+      Monitor.findByIdAndUpdate(monitor._id, { enabled: false, archivedAt: new Date(), status: 'paused' })
+    ).rejects.toThrow() // or implement resolution
+  })
+
+  it('server restart recovers incident state from DB', async () => {
+    for (let i = 0; i < 3; i++) await persist(monitor, { ok: false, errorType: 'Timeout', checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: null, slow: false, source: 'scheduled' })
+    // Simulate restart: reload monitor from DB
+    const reloaded = await Monitor.findById(monitor._id).lean()
+    expect(reloaded.incidentOpen).toBe(true)
+    expect(reloaded.failures).toBe(3)
+    expect(reloaded.failureStartedAt).not.toBeNull()
+    // Next check should continue correctly
+    await persist(reloaded, { ok: true, checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: 200, slow: false, errorType: null, source: 'scheduled' })
+    const after = await Monitor.findById(monitor._id).lean()
+    expect(after.status).toBe('recovering')
+  })
+
+  it('duplicate incident prevented by unique index', async () => {
+    // Manually create open incident
+    await Incident.create({ monitorId: monitor._id, status: 'open', startedAt: new Date(), confirmedAt: new Date(), errorType: 'Timeout', failedChecks: 3, lastFailureAt: new Date() })
+    // Try to open another via persist
+    await expect(
+      persist(monitor, { ok: false, errorType: 'Timeout', checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: null, slow: false, source: 'scheduled' })
+    ).rejects.toThrow() // E11000 duplicate key
+  })
+
+  it('transaction retry only on transient errors', async () => {
+    // Mock mongoose.connection.transaction to throw permanent error
+    const original = mongoose.connection.transaction
+    mongoose.connection.transaction = vi.fn().mockRejectedValue(new mongoose.Error.ValidationError())
+    await expect(
+      persist(monitor, { ok: false, errorType: 'Timeout', checkedAt: new Date(), runId: crypto.randomUUID(), latencyMs: 100, statusCode: null, slow: false, source: 'scheduled' })
+    ).rejects.toThrow()
+    expect(mongoose.connection.transaction).toHaveBeenCalledTimes(1) // No retry
+    mongoose.connection.transaction = original
+  })
+})
+```
+---
+Summary
+The core state machine is solid. The main risks are transaction retry semantics and incident/monitor drift — both can leave monitors unable to record checks until manual intervention.

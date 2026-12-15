@@ -1,0 +1,12 @@
+{
+  "name": "apiwatch-browser-tests",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node smoke.mjs"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "playwright-core": "1.66.0"
+  }
+}

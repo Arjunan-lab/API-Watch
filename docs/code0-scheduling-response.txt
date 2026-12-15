@@ -1,0 +1,298 @@
+Analysis: APIWatch Monitoring & Scheduling Mechanism
+Architecture Summary
+The system uses a single-process, in-memory scheduler (scheduler.service.js) that:
+
+Runs every 5 seconds (scanMs = 5000)
+Scans for monitors with nextCheckAt <= now and enabled: true
+Limits to 5 concurrent checks (concurrent >= 5 throws 409)
+Uses per-monitor locks to prevent duplicate concurrent checks
+Has a 15-second backoff for failed checks
+The HTTP checker (healthCheck.service.js) uses undici Agent with:
+
+5s DNS lookup timeout in safeLookup
+Configurable per-monitor timeoutMs (1000-10000ms) via AbortSignal.timeout
+Max response size of 64KB
+Proper cleanup in finally block (response.body.cancel() + dispatcher.destroy())
+---
+
+Scenario Analysis
+1. Six or More APIs Need Checking Simultaneously
+Problem: Hard limit of 5 concurrent checks blocks excess checks
+
+javascript// scheduler.service.js:28-36
+async function withSlot(work) {
+  if (concurrent >= 5) throw new HttpError(409, 'All check slots are busy. Try again shortly.')
+  concurrent++
+  try { return await work() } finally { concurrent-- }
+}
+When 6+ monitors are due:
+
+The scheduler's tick() collects up to 50 due monitors (line 104)
+But the loop at line 109 breaks when concurrent >= 5
+Remaining due monitors stay in DB with nextCheckAt in the past
+Next tick (5s later) picks them up again
+Result: Checks are serialized in batches of 5, adding up to ~1s latency per extra batch
+Impact: With 20 monitors at 60s intervals, worst-case a monitor waits ~15s past its scheduled time.
+
+---
+
+2. Scheduled and Manual Checks Overlap
+Problem: Manual checks can starve scheduled checks (and vice versa)
+
+Both share the same concurrent counter and same lock namespace:
+
+javascript// scheduler.service.js:37-56 (quick - manual)
+async function quick(userId, target, settings) {
+  return locked('quick:' + userId, () => withSlot(async () => { ... }))
+}
+
+// scheduler.service.js:58-83 (runOnce - scheduled or manual)
+async function runOnce(id, userId = null) {
+  const manual = !!userId
+  return locked(String(id), () => withSlot(async () => { ... }))
+}
+A user spamming manual checks (rate-limited to 10/min at /api/quick-check) consumes all 5 slots
+Scheduled checks get 409 All check slots are busy and go into 15s backoff
+No priority mechanism — scheduled checks have no precedence
+Additional issue: Manual runOnce uses locked(String(id)) same as scheduled. If a user triggers manual check while scheduled check is running, the manual gets 409 A check or update is in progress.
+
+---
+
+3. HTTP Timeouts Handled Correctly?
+Mostly yes, but with gaps:
+
+Timeout	Location	Value	Notes
+DNS lookup	targets.js:75-77	5000ms	Only in verifyDestination (save-time), not at check-time
+TCP connect + request	healthCheck.service.js:45	m.timeoutMs (1000-10000)	Via AbortSignal.timeout
+Response body	—	—	No timeout — maxResponseSize: 65536 limits bytes but not time
+Gap: safeLookup (used at check-time via Agent) has no timeout — it uses Node's default DNS timeout (can be 30s+). The 5s timeout only applies at monitor creation (verifyDestination).
+
+Gap: No total request timeout (connect + headers + body). A slowloris-style server sending 1 byte/second could hold a slot indefinitely (up to timeoutMs only covers until first byte of response).
+
+---
+
+4. Network Resources Properly Released?
+Yes, correctly implemented:
+
+javascript// healthCheck.service.js:66-69
+} finally {
+  await response?.body?.cancel().catch(() => {})
+  await dispatcher.destroy()
+}
+dispatcher.destroy() closes the Agent's connections
+response.body.cancel() aborts incomplete reads
+New Agent created per check — no connection pooling across checks (intentional for isolation)
+Minor concern: dispatcher.destroy() returns a promise that rejects if already destroyed. The .catch(() => {}) on body.cancel handles that, but destroy() itself isn't wrapped — though undici's destroy is idempotent in practice.
+
+---
+
+5. Can a Slow API Delay Other API Checks?
+Yes, two ways:
+
+A. Slot exhaustion (primary)
+
+javascript// scheduler.service.js:109
+if (stopping || concurrent >= 5) break
+A 10s timeout API holds a slot for 10s. 5 such APIs = 10s where no other checks run.
+
+B. Sequential processing in tick()
+
+javascript// scheduler.service.js:107-116
+for (const { _id } of due) {
+  ...
+  tasks.push(runOnce(id).catch(...))
+}
+await Promise.allSettled(tasks)
+Tasks are created sequentially in the loop (though run in parallel). If runOnce does heavy DB work before withSlot, it could delay task creation — but this is negligible.
+
+No per-host limiting: 5 checks to the same slow API = all slots consumed.
+
+---
+
+6. Server Restart Behavior
+Problem: No persistence of scheduler state — monitors can be checked late or twice
+
+State	Persisted?	Impact
+nextCheckAt	✅ Yes (DB)	Correct — monitors due immediately after restart
+backoff map	❌ No (memory)	Failed monitors lose 15s backoff — retried immediately
+locks set	❌ No (memory)	If restart mid-check, same monitor can run again
+concurrent counter	❌ No (memory)	Resets to 0 — correct
+scanning flag	❌ No (memory)	Resets — correct
+Critical gap: A check in-flight at shutdown:
+
+stop() waits for locks.size === 0 (line 140) — but only waits 30ms intervals
+If check takes > few seconds, stop() returns while check still runs
+Check completes, calls save() — but MongoDB connection may be closing
+Monitor's nextCheckAt not updated (commit fails silently or throws)
+On restart, monitor appears overdue → checked again
+---
+
+Genuine Problems (Ranked by Severity)
+#	Problem	File:Line	Impact
+1	No DNS timeout at check-time	targets.js:57-66	Slow/hanging DNS blocks slot for 30s+
+2	No total request timeout	healthCheck.service.js:40-46	Slow response body holds slot indefinitely
+3	Manual checks starve scheduled	scheduler.service.js:28-36	SLA breach for scheduled monitoring
+4	In-flight check lost on restart	bootstrap.js:19-25 + scheduler.service.js:137-141	Duplicate checks or missed nextCheckAt update
+5	Backoff lost on restart	scheduler.service.js:11	Failed monitors hammered immediately
+6	Fixed 5-slot limit, no queue	scheduler.service.js:109	Predictable latency spikes at scale
+7	No per-host concurrency limit	—	One slow API DoSes all monitoring
+---
+
+Practical Improvements (Single-Server, No New Infrastructure)
+1. Add DNS + Total Request Timeouts (Critical)
+javascript// healthCheck.service.js — wrap fetch with a total timeout
+const controller = new AbortController()
+const totalTimeout = setTimeout(() => controller.abort(), m.timeoutMs)
+const timeoutSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(m.timeoutMs)])
+
+try {
+  response = await fetch(target.url, {
+    ...,
+    signal: timeoutSignal,  // replaces AbortSignal.timeout(m.timeoutMs)
+  })
+} finally {
+  clearTimeout(totalTimeout)
+}
+Also add DNS timeout in safeLookup (or use dns.promises with AbortSignal):
+
+javascript// targets.js — add timeout to safeLookup
+export function safeLookup(hostname, options, callback) {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 5000)
+  dns.lookup(hostname, { all: true, family: 4, signal: controller.signal }, (err, records) => {
+    clearTimeout(timeout)
+    ...
+  })
+}
+2. Priority Queue for Scheduled vs Manual Checks
+javascript// scheduler.service.js — separate slots or priority
+const SCHEDULED_SLOTS = 4
+const MANUAL_SLOTS = 1
+// Or: scheduled checks bypass slot check if they've been waiting > interval * 1.5
+Simpler: Track waitingSince for scheduled checks; if Date.now() - waitingSince > m.interval * 1000 * 1.5, grant slot even if concurrent >= 5.
+
+3. Persist Backoff to Database
+Add backoffUntil field to Monitor model:
+
+javascript// monitor schema
+backoffUntil: { type: Date, default: null },
+In tick(): query backoffUntil: { $lte: new Date() } or $exists: false.
+In runOnce catch: await Monitor.updateOne({ _id: id }, { backoffUntil: new Date(Date.now() + 15000) })
+
+4. Graceful Shutdown Wait for In-Flight Checks
+javascript// bootstrap.js:19-25
+async function stop() {
+  ...
+  await Promise.all([
+    close(api),
+    jobs?.stop(),
+    // NEW: wait for in-flight checks with timeout
+    waitForInflightChecks(30000)
+  ])
+  ...
+}
+
+// scheduler.service.js — expose in-flight count
+let inflight = 0
+async function withSlot(work) {
+  ...
+  inflight++
+  try { return await work() } finally { inflight-- }
+}
+// In stop(): while (inflight > 0 && !timeout) await wait(100)
+5. Per-Host Concurrency Limit
+javascript// scheduler.service.js — track by hostname
+const hostConcurrent = new Map()
+async function withSlot(work, hostname) {
+  const hostCount = hostConcurrent.get(hostname) || 0
+  if (hostCount >= 2) throw new HttpError(409, 'Host limit reached')
+  hostConcurrent.set(hostname, hostCount + 1)
+  try { return await work() } finally { hostConcurrent.set(hostname, hostCount) }
+}
+6. Replace Fixed Limit with Token Bucket (Optional)
+javascript// Instead of hard 5, use configurable token bucket
+const tokens = 5, refillRate = 5/5000 // 5 per 5s
+// Allows burst but averages to sustainable rate
+---
+
+Automated Test Cases
+Unit Tests (Jest)
+javascript// tests/scheduler.concurrent.test.js
+describe('Scheduler concurrency', () => {
+  test('limits to 5 concurrent checks', async () => {
+    const jobs = scheduler(cfg, { scanMs: 100 })
+    const slowProbe = () => new Promise(r => setTimeout(() => r({ok:true}), 200))
+    
+    // Start 6 checks
+    const promises = Array(6).fill().map(() => jobs.runOnce(id))
+    const results = await Promise.allSettled(promises)
+    
+    expect(results.filter(r => r.status === 'rejected').length).toBe(1)
+    expect(results[5].reason.statusCode).toBe(409)
+  })
+
+  test('scheduled checks get priority over manual', async () => {
+    // Fill slots with manual checks, verify scheduled still runs
+  })
+
+  test('backoff persists across restart', async () => {
+    // Fail a check, restart scheduler, verify backoff respected
+  })
+})
+
+// tests/healthCheck.timeouts.test.js
+describe('HTTP timeouts', () => {
+  test('DNS timeout at check-time', async () => {
+    // Mock slow DNS, verify check completes in ~5s not 30s+
+  })
+
+  test('total request timeout includes body', async () => {
+    // Server sends 1 byte/sec, verify abort at timeoutMs
+  })
+
+  test('resources released on timeout', async () => {
+    // Verify dispatcher.destroy() called after AbortError
+  })
+})
+
+// tests/scheduler.shutdown.test.js
+describe('Graceful shutdown', () => {
+  test('waits for in-flight checks before stopping', async () => {
+    // Start long check, call stop(), verify wait
+  })
+
+  test('in-flight check updates nextCheckAt on completion', async () => {
+    // Stop mid-check, verify DB updated after check finishes
+  })
+})
+Integration Tests
+javascript// tests/integration/monitoring.flow.test.js
+describe('Full monitoring flow', () => {
+  test('6 monitors at 10s interval — all checked within 20s of schedule', async () => {
+    // Create 6 monitors, wait 25s, verify all have checks
+  })
+
+  test('manual check during scheduled — both complete, no 409', async () => {
+    // Trigger scheduled, then immediate manual, verify both succeed
+  })
+
+  test('slow API (10s) does not block other hosts', async () => {
+    // 1 slow + 4 fast monitors, verify fast ones checked on time
+  })
+})
+Load/Chaos Tests (k6 or custom)
+javascript// tests/load/concurrent-checks.js
+// k6 script: ramp to 50 monitors, verify 95th percentile latency < interval * 1.2
+---
+
+Summary
+Area	Status	Fix Effort
+Concurrency limit	⚠️ Works but rigid	Low (priority queue)
+Manual vs scheduled	❌ Starvation risk	Medium
+DNS timeout	❌ Missing at check-time	Low
+Total request timeout	❌ Missing body timeout	Low
+Resource cleanup	✅ Correct	—
+Slow API isolation	❌ No per-host limit	Low
+Restart safety	❌ Backoff + in-flight lost	Medium
+Observability	⚠️ Only console.error	Low (add metrics)
+The highest ROI fixes are: DNS timeout, total request timeout, and backoff persistence — all < 50 lines each. The concurrency model works for a single-server MERN app but needs priority queuing for production SLA compliance.

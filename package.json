@@ -1,0 +1,11 @@
+{
+  "name": "apiwatch",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "setup": "npm ci --prefix server && npm ci --prefix client",
+    "build": "npm run build --prefix client",
+    "start": "npm run build && npm run local --prefix server",
+    "test": "npm test --prefix server && npm test --prefix client"
+  }
+}

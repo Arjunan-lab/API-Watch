@@ -1,0 +1,119 @@
+APIWatch test & code-quality review
+Inspected: server/tests/core.test.js (87 lines), github.test.js (42), integration.test.js (243), quick.test.js (245), e2e/smoke.mjs (251), plus the code under test: healthCheck.service.js, targets.js, scheduler.service.js, incident.service.js, analytics.service.js, githubStatus.js, lab.service.js, env.js, validators/index.js, models/index.js, middleware/auth.js, utils/errors.js, routes/monitors.js + reports.js, app.js, bootstrap.js, and the client (api.js, ui.jsx, Charts.jsx, Monitors.jsx, pages). PR Reviewer and Security Reviewer also reviewed in parallel; I verified their claims against the code and dropped the ones that were already covered (see "Already covered"). No files modified.
+
+Overall verdict
+The backend test strategy is unusually strong for a single-commit app — the what to test thinking is excellent. The gaps are mostly (a) a few high-risk security/operability invariants tested only at the unit level or not at all, (b) orchestration that makes backend tests order-dependent and slow, and (c) no client unit/component tests at all — the entire frontend is covered only by one 251-line E2E script that mixes screenshots/a11y with behaviour. Duplication exists but is modest; the bigger maintainability issue is test files re-implementing the same DB/harness setup.
+
+---
+
+What's strong (no action needed)
+core.test.js:7-29 — the incident state machine is exercised with full F/S/D sequences (FFFSF, FFFSSFFF…), asserting status and open/resolve action counts. This is exactly the right way to test incident.service.js:5-26.
+core.test.js:45-73 + quick.test.js:74-91 — SSRF defence is well pinned: approved-target rejection, 14 private/reserved IPv4 ranges (169.254.169.254, 100.64.0.1, IPv4-mapped IPv6), URL credential/?key= rejection, mixed DNS answers blocked at both socket and save stage (quick.test.js:124-136).
+github.test.js:32-41 — GitHub indicator fails closed on unreadable body, unexpected indicator, HTTP 503, and >16 KB bodies; response body never leaks (:25).
+quick.test.js:137-160 — Quick Check is proven not to persist or trigger incidents, and existingMonitorId is correctly owner-scoped (:176-177, :225).
+Error sanitisation (core.test.js:74-86) — network error symptoms asserted without leaking raw messages; classifyHttp/classifyNetwork coverage is good.
+integration.test.js:163-182 — idempotent runId commit, health 503 on disconnect, nextCheckAt preserved across reconnect. Nice operability tests.
+---
+
+P1 — Fix before relying on the suite (genuine issues)
+1. Integration suites are order-dependent scenarios, not independent tests.
+integration.test.js has 8 it blocks sharing mutable module state (first, second, id, monitor, incidentId at :16) where each depends on the previous one's side effects (e.g. id set at :82, used at :20; counts at :159, :199 assume everything before ran). Running with -t, shuffling, or a failure in test 2 cascades into misleading failures everywhere downstream. quick.test.js:58-67 does this better with afterEach cleanup.
+→ Keep the end-to-end scenario but add a shared tests/helpers.js (replica boot, agent() factory, register-user helper) and split into independent its with beforeEach seeding. Existing deps only (Vitest + supertest + a local helper module).
+
+2. No client unit/component tests — e2e/smoke.mjs is the only frontend safety net.
+client/package.json has only build/dev/preview scripts; no vitest/jest/testing-library. Everything in api.js (401 → session-expired dispatch :25-26, query invalidation on delete :44-59), ui.jsx formatters (ms, percent, duration, stamp :14-36), Charts.jsx tick/step maths (:59-67), and form handling in QuickCheck.jsx:87-92 / Monitors.jsx:32-42 is covered only indirectly by the happy-path E2E. A regression in duration() or the useWrite invalidation predicate won't be caught until someone opens a browser.
+→ Cheapest practical step (no new runner): add the pure formatters/tick logic tests... actually those are TSX — the lowest-friction option is Vitest + @testing-library/react in the client (one devDep, reuses the server's Vitest), starting with api.js's request() error mapping and the formatters. If you want zero deps, extract pure helpers and test them from the server's Vitest config.
+
+3. E2E mocks its most security-sensitive flow.
+smoke.mjs:114-141 replaces **/api/quick-check with a canned degraded response — so the real Quick Check → persistence → scheduler path is never exercised in a browser (the comment at :114 acknowledges this). The E2E also never asserts: wrong-password login error, duplicate-email error text, monitor-limit 409 message, 429 rate-limit UI, session-expired → login redirect, or network-offline banner (api.js:23).
+→ Use the real server (already booted at :88-100) with lab monitors for the quick-check happy path instead of page.route; add 2-3 route.fulfill cases only for the error states (401 session expiry, 500) that are hard to trigger live.
+
+4. smoke.mjs conflates three jobs and can't run selectively.
+Screenshots (snap :44-54), axe (:55-64), overflow checks, and the behavioural flow are one 251-line top-to-bottom script with a single try/catch (:86-250). One failure aborts everything after it; there's no way to re-run just the a11y pass. Also note assert.equal(errors.length, 0) at :241 makes any console.error fatal, which will bite the first time a benign warning appears.
+→ Minimal restructure without Playwright Test: split snap/axe into a helper module and wrap sections in small test()-style blocks that collect failures and report at the end; keep screenshot generation but make overflow/a11y failures non-aborting (collect and assert at the end).
+
+5. Two security invariants are only unit-tested, never end-to-end.
+
+DNS-rebinding TOCTOU: verifyDestination (targets.js:72-89) re-checks at save time and safeLookup at connect time — the two-point defence is tested (quick.test.js:124-136) but there's no test that a monitor created with a public answer keeps failing safely when DNS later flips private, i.e. the checkTarget → BLOCKED_ADDRESS → 400 path through the scheduler (scheduler.service.js:49, :72). If checkTarget ever stops re-validating, saved monitors would probe private targets with no test noticing.
+SSRF via redirect is tested for the checker (integration.test.js:118-125) but not for githubIndicator following redirect: 'manual' — actually that's fine; the real gap is HTTP (not HTTPS) lab targets: checkTarget accepts http://127.0.0.1:<demoPort>/demo/health only via the lab id. There's no test that a custom monitor can't smuggle the lab URL through publicTarget (it can't — no dot/127.0.0.1 — but core.test.js:50 only pins the approved-target path, not the createFromUrl path end-to-end).
+6. auth rate-limiting and token-expiry behaviour have no dedicated test.
+app.js:52 mounts limit(20, 15min) on /api/auth, but no test asserts the 429 after 20 attempts, and JWT expiresIn: '1h' (auth.js:10) is only tested via an expired token (integration.test.js:66-67). Brute-force protection is a headline auth feature with zero regression coverage.
+→ Add a supertest loop in the existing harness: 21 failed logins → expect 429 with RATE_LIMIT code; assert the WWW-Authenticate/error shape matches handleError.
+
+---
+
+P2 — Coverage gaps worth closing (existing deps only)
+#	Gap	Where / what to add
+7	metrics() p95 with non-uniform histogram — core.test.js:32 uses all counts=1, so nearest-rank edge cases (skewed weights [ {10:9}, {900:1} ] → p95 should land on 900-side boundary) go untested. Also metrics(0,…) returns uptime: null — good — but no test for total>0, successes=0 (uptime 0, mean null).	Extend core.test.js:31-43 with weighted histograms
+8	classifyNetwork ETIMEDOUT/ECONNRESET branches — healthCheck.service.js:21 checks code.includes('TIMEOUT') but only TimeoutError/AbortError are pinned (core.test.js:82). A real ETIMEDOUT from undici would fall through to generic — untested either way.	Add ETIMEDOUT, ECONNRESET, CERT_HAS_EXPIRED (present), DEPTH_ZERO_SELF_SIGNED_CERT cases to core.test.js:74-86
+9	PATCH expectedStatus while incident open → 409 (monitors.js:95-100) — no test drives a monitor into incidentOpen then tries the edit. Also the reset-to-unknown branch (:101-106) is untested.	integration test: open incident → PATCH → 409; resolve → PATCH → 200 + status reset
+10	range() validator edges (validators/index.js:49-62) — future to, from >= to, >30-day span, invalid ISO all throw 400, but nothing asserts it; paging bounds (page=0, limit=101) likewise. These guard the analytics queries.	Unit tests in core.test.js (pure functions, no DB)
+11	Analytics bucket/pause math (analytics.service.js:64-99) — pausedMs, emptyMonitors, metrics integration with real Pause rows are never asserted; only summary totals (integration.test.js:159). A regression in bucket stepping would silently corrupt charts.	One integration test seeding Checks+Pauses across bucket boundaries
+12	Scheduler backoff → retry (scheduler.service.js:112-115) — failed scheduled checks set a 15 s backoff; no test asserts the monitor is skipped during backoff and retried after. Also tick() limit(50) and scanning re-entrancy (:86) untested.	quick/integration-style test with a failing probe + fake timers or direct backoff manipulation via tick timestamps
+13	Scheduler stop-drain (scheduler.service.js:137-141) — stop() waits for locks/scan; untested. Matters for the SIGTERM story in bootstrap.js:35-36.	Unit test with a blocked locked() work fn
+14	persist() retry path (incident.service.js:86-99) — retry-on-transaction-failure with backoff is critical code with zero coverage; the idempotency test (integration.test.js:174-176) covers dedupe but not retry.	Inject a save that fails once (scheduler already accepts {save} injection :9) and assert eventual commit
+15	Quick-check concurrency per-account is tested (quick.test.js:228-244) but the 429 rate limit before dispatch (app.js:65) interacts with it — after 10 quick-checks/min the route 429s; untested in combination.	Quick test: exhaust limit → 429; slot freed → 200
+---
+
+P3 — Duplication & maintainability
+Duplication (real, but contained):
+
+DB/harness setup duplicated 3×: integration.test.js:24-38,39-44, quick.test.js:36-72, and again inside smoke.mjs:87-100 (replica + start() + env). Extract server/tests/helpers.js exporting bootTestDb(), makeAgent(), registerUser() — kills ~60 lines × 2 and makes P1.1 easy.
+URL-denial lists overlap: core.test.js:47-56, :58-71 and quick.test.js:76-90 re-list similar bad URLs/addresses. Consolidate into one parametrised table in core.test.js and import it, or accept it (they test different layers — approved vs pasted — so some overlap is intentional).
+Client↔server status vocabulary duplicated: githubDescriptions (MonitorDetails.jsx:10-15), indicators (githubStatus.js:2), the status enum in models/index.js:28-32, and the filter list in Monitors.jsx:40 all hand-list the same enums. A shared constants file (or at least a comment tying them) prevents silent drift. Minor.
+Range options [1,24,168,720] ↔ labels ['1h','24h','7d','30d'] (ui.jsx:59) — parallel arrays that must stay in sync; make it one array of pairs.
+Readability (mostly good; a few dense spots):
+
+scheduler.service.js:91-104 — the tick() due-monitor query packs lock exclusion, backoff exclusion, approved-target filtering, and the public-URL gate into one 14-line object. Correct, but the hardest code in the repo to review. A 3-line comment on why each clause is there would pay off.
+analytics.service.js:74-90 — nested loop mixing bucket/pause/empty-window maths; consider extracting bucketStats() — also makes P2.11 testable in isolation.
+healthCheck.service.js:49 — ok = statusCode === expectedStatus && (statusCode < 300 || statusCode >= 400) is correct but the redirect-block logic deserves its name (expectedStatus validator already forbids 3xx successes at validators/index.js:20).
+Positive: incident.service.js (transition/commit/persist split), targets.js comments, the HttpError/handleError centralisation, and Zod validators are all clean and readable. No dead code spotted.
+Error-handling/edge cases (code, not just tests):
+
+bootstrap.js:39-50 — startup failure logs e.name/e.code only and sets process.exitCode = 1 but keeps the process alive (no process.exit), so a failed start can hang a supervisor. Worth a test (or process.exit(1)) — flagging as a genuine issue.
+analytics.service.js:7 — histogram.find(row => (remaining -= row.count) <= 0) mutates remaining inside find; works, but if successes is 0, remaining starts 0 and the first row (count ≥ 1) makes it ≤0 immediately → p95Ms could be non-null with zero successes. The metrics(0,[],[]) test passes only because the histogram is empty. Real latent bug — add the weighted/zero-success test from P2.7 first; fix by guarding successes === 0.
+---
+
+Already covered (PR Reviewer's flagged gaps that are tested — verified and excluded)
+Manual-check 429 cooldown — integration.test.js:102 (await check().expect(429)).
+Paused-monitor check → 409 — integration.test.js:147.
+Paused monitor skipped by scheduler — integration.test.js:195-197 (sets nextCheckAt to epoch while paused, ticks, count stays).
+ECONNREFUSED classification — core.test.js:77.
+---
+
+Prioritised recommendations (in order)
+Extract server/tests/helpers.js and make integration tests independent (P1.1 + P3 duplication). Effort: small; impact: high — unlocks everything else.
+Fix the metrics() zero-success p95 bug with a failing test first (P3, analytics.service.js:7).
+Add the missing security regression tests: auth rate-limit 429 (P1.6), DNS-flip-after-save → BLOCKED_ADDRESS 400 (P1.5), expectedStatus PATCH while incident open → 409 (P2.9).
+Introduce minimal client tests — Vitest + Testing Library (or pure-helper tests) for api.js error mapping and ui.jsx formatters (P1.2).
+Un-mock the E2E quick-check path and add error-state assertions; split smoke.mjs so a11y/screenshot failures don't abort behaviour checks (P1.3, P1.4).
+Fill the P2 table (validators, analytics buckets, backoff, persist retry, stop() drain) — all doable with existing Vitest/supertest/memory-server, no new deps.
+Small cleanups: shared status/indicator constants, Range pairs, comments on tick()/analytics hot spots.
+No files were modified, per your instruction. Tell me which tier you'd like to implement first (I'd suggest P1.1 → the metrics fix → the security tests) and I'll put together a plan — or just say the word and I'll start with the test-helper extraction.
+
+
+Received the findings
+Security review update
+The Security Reviewer has finished. I checked its findings against the code before adding them here: several of its highest-severity claims don't hold up, and a few things it called untested are already pinned. The main analysis above otherwise stands — these are corrections and additions, not a rewrite.
+
+No confirmed critical or high-severity code defect. The remaining security items are regression tests around lifecycle changes, not active vulnerabilities.
+
+Claims checked and rejected / downgraded
+Claim	Verdict	Evidence
+safeLookup lets a mixed A+AAAA answer smuggle a private IPv6 to the socket	Rejected	server/src/services/targets.js:57-66 queries dns.lookup(hostname, { all: true, family: 4 }) and blocks if any record has family !== 4 (records.some(...)), so one IPv6 record fails the whole answer closed. Undici only ever receives records safeLookup returned.
+IPv6 private ranges untested in publicAddress	Rejected	targets.js:50-54 returns false for anything that isn't valid IPv4, and core.test.js:58-72 already pins ::1 and ::ffff:127.0.0.1.
+Pause/resume during an open incident untested	Already covered	integration.test.js:144-155 pauses mid-incident, asserts check → 409, resumes, and verifies the same incident resolves with failedChecks: 4.
+Redirect chains untested	Mostly rejected	healthCheck.service.js:43 uses redirect: 'manual', so only the first hop is ever seen; that 302 case is pinned at integration.test.js:118-125.
+Target substitution after creation untested	Partly covered	quick.test.js:99-101 asserts checkTarget throws when public URLs are disabled or the endpoint no longer matches. The missing piece is the HTTP/scheduler lifecycle (below).
+IDN/homograph "critical" bypass	Downgraded to low	new URL() punycode-normalises before the label regex and SHA-256 id are computed (targets.js:27-47), and preset matching is exact-href, so a confusable domain can't impersonate a preset. Worth one normalisation assertion, not a critical finding.
+Approved-endpoint hash collision "high"	Downgraded to low	The id is a 96-bit SHA-256 prefix (targets.js:47) over operator-supplied config; a collision is not a practical attack. Exact duplicate entries just overwrite with the identical target (env.js:29-33).
+expectedStatus: 302 via direct DB write	Rejected as a threat	All external writes pass the strict Zod validators (validators/index.js:11-21), which forbid 3xx. Someone with direct Mongo write access is already inside the trust boundary.
+Security tests actually worth adding (revised priority)
+DNS flip after save (highest value). Create a custom monitor while DNS answers public, then flip the stubbed answer to private and assert manual/scheduled checks 400 with "Destination blocked" and create no Check row. quick.test.js:124-136 covers a mixed answer at first save/quick-check, but not the save-now-flip-later lifecycle through the scheduler 🡒 checkTarget/safeLookup path (scheduler.service.js:72, targets.js:57-66). This is the one classic SSRF regression that would pass silently today.
+Approved-target revocation lifecycle. Create a monitor, remove its preset from config.targets (or flip allowPublicUrls off), then assert manual check → 409 and tick() creates no check. The unit half is covered (quick.test.js:99-101); the tick-query exclusion (scheduler.service.js:92-99) is not.
+Auth negative-token matrix (small, cheap). The allowlist at auth.js:34 is correct — pin it: token signed with a wrong secret, alg: none token, and malformed Authorization headers (Bearer with no token, Basic ...) all → 401. Existing coverage is missing-token and expired-only (integration.test.js:48, 66-67). Add the auth rate-limit 429 from P1.6 of the main report to the same block.
+CORS/static fallthrough (low). Assert a disallowed Origin gets no Access-Control-Allow-Origin/credentials headers (app.js:35), an authenticated unknown /api/... path returns the JSON 404, and an encoded traversal path returns the SPA shell rather than file contents (app.js:87-91).
+Not worth chasing
+Response-size: the generic path cancels the unread body (healthCheck.service.js:67), and the one path that reads a body — GitHub status — already caps at 16 KB and is tested (githubStatus.js:10-14, github.test.js:37).
+classifyNetwork "spoofing": error objects come from undici internally, never from user input, and the mapping only affects display text. The code->label table is already pinned in core.test.js:74-86.
+Bottom line: the security posture the tests protect (SSRF blocklists, mixed-DNS rejection, ownership scoping, hash hiding, fail-closed GitHub indicator) is genuinely well covered. The two lifecycle tests in items 1–2 above are the only security additions I'd prioritise before the P1 items in the main report. No files were modified.

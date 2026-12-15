@@ -1,0 +1,99 @@
+Analysis
+
+1. Database schema design & relationships ( server/src/models/index.js )
+Component	Observation	Impact
+User ↔ Monitor	Monitor.userId → User._id (ref).	Enforces ownership; used by owned() helper.
+Monitor → Check	Check.monitorId → Monitor._id.	One‑to‑many; queries usually filter by monitorId + checkedAt.
+Monitor → Incident	Incident.monitorId → Monitor._id.	One‑to‑many; unique partial index guarantees only one open incident per monitor.
+Monitor → Pause	Pause.monitorId → Monitor._id.	One‑to‑many; TTL on endedAt cleans up stale pauses.
+Check → retention	checkedAt field has expires: 2592000 (2 years).	Automatic TTL; however autoIndex: false means the TTL index must be created explicitly (verified by model.createIndexes()).
+Incident	No TTL defined; only unique partial index on open incidents.	Incidents can grow without bound → potential storage pressure.
+Pause	TTL on endedAt (2 years). Records without endedAt never expire.	May retain “active” pause entries forever.
+Monitor	archivedAt marks soft‑delete; no TTL.	Archived monitors accumulate unless a cleanup job runs.
+Indexes	• { enabled: 1, nextCheckAt: 1 } – supports scheduled checks.<br>• { userId: 1, archivedAt: 1 } – fast lookup of active monitors per user.<br>• { monitorId: 1, checkedAt: -1 } – supports Check list queries.<br>• { monitorId: 1, confirmedAt: -1 } – supports Incident sorting/filtering.<br>• { monitorId: 1, startedAt: -1 } & { monitorId: 1, endedAt: 1 } – support Pause queries.	Most query patterns are covered, but several important filters lack covering indexes (see below).
+2. Index efficiency & query performance ( models/index.js & analytics.service.js )
+Query pattern	Current index usage	Missing / sub‑optimal index	Recommendation
+List active monitors (Monitor.find({userId, archivedAt:null}))	{ userId:1, archivedAt:1 }	None	Keep as‑is.
+Find a monitor by id (Monitor.findOne({_id, userId}))	{ userId:1, archivedAt:1 } + _id index	None	Good.
+Check history for a monitor (range) (Check.find({monitorId, checkedAt: {$gte, $lte}}))	{ monitorId:1, checkedAt:-1 } (covers sort, not range)	Add { monitorId:1, checkedAt:1 } (or -1) and { monitorId:1, ok:1, checkedAt:1 } for the ok:true filter used in analytics.	Composite index will let MongoDB use a single index for both the $match and the sort/limit.
+Analytics – latency histogram (Check.aggregate([{$match:{monitorId:{$in:…}, checkedAt:window, ok:true}}])	No index on ok; relies on {monitorId, checkedAt} for range.	Add { monitorId:1, ok:1, checkedAt:1 } (or -1).	Enables index‑only scan for the $match and subsequent $group.
+Analytics – per‑monitor bucket counts (Check.aggregate([...]))	Same filter as above, but does not filter on ok, so it scans all checks.	Same composite index { monitorId:1, checkedAt:1 } (without ok) helps; adding ok makes it covering for the common case.	If failures are rare, consider a separate pipeline for failures.
+Incident lookup (open incidents) (Incident.find({monitorId:{$in:…}, status:'open'}))	Unique partial index { monitorId:1, status:'open' } (partial) + { monitorId:1, confirmedAt:-1 } for sort.	No index to support date range on confirmedAt when query includes a range (e.g., last 7 days).	Add { monitorId:1, confirmedAt:1 } (or -1) to allow efficient range scans.
+Pause retrieval (by date) (Pause.find({monitorId, startedAt:{$lte:…}, endedAt:{$gte:…}}))	{ monitorId:1, startedAt:-1 } helps the startedAt part; endedAt condition may require a collection scan.	Add { monitorId:1, endedAt:1 } (or a compound { monitorId:1, startedAt:1, endedAt:1 }).	Improves filtering on both date fields.
+Monitor status filtering (Monitor.find({status:'down', enabled:true}))	No index on status or enabled.	Add { status:1 } and/or { enabled:1 } (or combined { enabled:1, status:1 }).	Speeds up admin‑level dashboards.
+Permanent delete cascade (mutate('delete') transaction)	Deletes children then parent within a transaction.	No index gaps; transaction already ensures atomicity.	Ensure that the order (children first) remains unchanged.
+3. Permanent monitor deletion & related record cleanup ( server/src/routes/monitors.js )
+Transaction usage – mutate('delete') runs a single MongoDB transaction that:
+Deletes all Check documents (deleteMany).
+Deletes all Incident documents (deleteMany).
+Deletes all Pause documents (deleteMany).
+Deletes the Monitor document itself.
+Correctness – Because all steps run in the same transaction, a failure at any point rolls back the whole operation, preserving consistency.
+Observations:
+The transaction is read‑only for the findOwned lookup before the transaction starts, which is fine.
+No explicit check that the monitor is not already archived; findOwned guarantees archivedAt: null, so the monitor is active.
+If the transaction times out (e.g., long‑running deletes), the whole operation aborts – may affect latency but not data integrity.
+4. User data isolation & ownership validation ( monitorRoutes.js )
+owned(userId) helper returns { userId, archivedAt: null }; all read/write operations are built on this scope, guaranteeing that a user never sees or modifies another user’s data.
+findOwned validates that the _id belongs to the requesting user; it throws HttpError(404) if not.
+All route handlers (GET /:id, PATCH /:id, DELETE /:id, etc.) first call findOwned, so ownership is enforced at the framework level.
+No obvious bypass – the design is solid; the only indirect path is the analytics endpoint which receives a list of monitor IDs but still uses the same owned scope when fetching monitors.
+5. History retention & TTL indexes ( models/index.js )
+Collection	TTL present?	Comments
+Check	Yes – checkedAt → 2 years (expires: 2592000).	May be longer than needed; consider 1 year if historical analysis beyond that is unnecessary.
+Pause	Yes – endedAt → 2 years.	“Active” pauses (no endedAt) never expire.
+Incident	No TTL.	Could lead to unbounded growth; a TTL (e.g., 5 years) or periodic purge job is advisable.
+Monitor (archived)	No TTL.	Archived monitors accumulate; a TTL on archivedAt (e.g., 5 years) or a background cleanup job is recommended.
+6. Analytics accuracy & database scalability ( services/analytics.service.js )
+Aggregation load – The analytics function performs five separate aggregations and then runs client‑side JavaScript loops (monitors.map, bucket calculations, empty‑monitor detection). This can become a bottleneck as the number of monitors or the window size grows.
+Missing indexes (see section 2) cause full collection scans on Check.ok and on Incident.confirmedAt ranges, increasing CPU and I/O.
+Empty‑monitor detection – Implemented with a JavaScript loop over all monitors for each bucket, which is O(monitors × buckets). This is expensive for large installations.
+Bucket calculation – Uses $floor division on checkedAt for every monitor; could be simplified or pre‑computed if the bucket granularity is fixed.
+7. Genuine issues identified (with file references)
+#	Issue	File(s)	Why it matters
+1	No TTL index on Incident	models/index.js (Incident schema)	Incidents can grow indefinitely → storage pressure.
+2	Missing composite index for analytics Check queries (filter on monitorId, ok, checkedAt)	models/index.js (Check schema) & analytics.service.js	Current {monitorId, checkedAt} index does not cover ok:true; leads to full scans.
+3	No index to support Incident date range filters (e.g., “open incidents in the last 30 days”)	models/index.js (Incident schema)	Existing {monitorId, confirmedAt:-1} is sorted, not optimal for range queries.
+4	No TTL on Incident	models/index.js	Unbounded incident data may impact performance and backup size.
+5	No TTL on archived Monitor records	models/index.js (Monitor schema)	Soft‑deleted monitors accumulate forever unless a cleanup process runs.
+6	No index on Monitor.enabled / status	models/index.js (Monitor schema)	Queries that filter active or status‑specific monitors may scan many documents.
+7	No index on Check.ok	models/index.js (Check schema)	Analytics $match on ok:true forces collection scans.
+8	Pause TTL only on endedAt; active pauses never expire	models/index.js (Pause schema)	May retain stale pause entries indefinitely.
+9	Potential missing TTL creation due to autoIndex:false	connect() in models/index.js	Must verify that createIndexes() actually creates the TTL index on checkedAt; if not, the 2‑year expiration will not occur.
+10	Heavy client‑side loops in analytics (empty‑monitor detection, per‑bucket calculations)	analytics.service.js	CPU‑bound work can delay response for large datasets.
+8. Recommendations (practical, single‑server MERN)
+Add missing indexes (run db.check.createIndex(...) etc.)
+Check: { monitorId: 1, ok: 1, checkedAt: 1 } (or -1).
+Incident: { monitorId: 1, confirmedAt: 1 } (or -1).
+Pause: { monitorId: 1, endedAt: 1 }.
+Monitor: { enabled: 1 }, { status: 1 }, { userId: 1, enabled: 1, status: 1 }.
+Create TTL indexes (if not already present):
+Incident: { confirmedAt: 1 } with expireAfterSeconds: 315360000 (10 years) or a lower value if retention is shorter.
+Monitor (archived): { archivedAt: 1 } with expireAfterSeconds: 157680000 (5 years).
+Verify that createIndexes() actually builds the TTL index on checkedAt (the schema already defines expires). If not, add an explicit Check.collection.createIndex({ checkedAt: 1 }, { expireAfterSeconds: 2592000 }).
+Optimize analytics
+Replace the JavaScript bucket‑empty‑monitor loop with an aggregation that uses $lookup/$unwind or a separate “monitor‑status” collection that records whether a monitor has any check in a bucket.
+Cache the result of monitors.map (interval, createdAt) in a dedicated collection updated by the scheduler to avoid repeated reads.
+Permanent delete & cleanup
+Keep the current transactional delete (children first) – it already guarantees atomicity.
+Add a background job (e.g., a Node cron) that purges archived monitors older than X years and their related Check, Incident, Pause records in bulk (outside a transaction for performance).
+Data‑ownership enforcement
+No code changes required; the existing owned() helper and findOwned guard are sufficient.
+Add a unit test that attempts to fetch a monitor belonging to another user and expects a 404/401.
+Testing strategy (automated test cases)
+Transaction rollback test – create a monitor, enqueue a delete transaction that artificially fails on the deleteMany of Check (e.g., throw an error). Verify that no Check, Incident, Pause, or Monitor documents remain.
+Ownership test – have two users create monitors; ensure each user’s API only returns their own monitors (GET /monitors, GET /:id).
+TTL verification – insert a test Incident and a test Check older than the TTL, then wait (or mock time) and assert they are removed.
+Analytics performance test – run analytics with 1 000 monitors over a 30‑day window; measure execution time and confirm that the DB query plan uses the new composite indexes (use explain()).
+Concurrent create test – spawn 5 parallel POST /monitors requests for the same user; verify that the 10‑monitor limit is enforced and that no duplicate endpoint entries are created.
+9. Summary of immediate “quick wins”
+Action	File	Reason
+Add { monitorId:1, ok:1, checkedAt:1 } index on Check	models/index.js	Speeds up both histogram and bucket aggregations.
+Add { monitorId:1, confirmedAt:1 } index on Incident	models/index.js	Enables efficient date‑range queries for open/closed incidents.
+Add TTL index on Incident (confirmedAt) with reasonable expiration	models/index.js (schema)	Prevents unbounded growth.
+Add TTL on archived Monitor (archivedAt)	models/index.js	Automatic cleanup of soft‑deleted data.
+Verify TTL creation for Check (ensure createIndexes runs)	connect() in models/index.js	Guarantees 2‑year expiration actually occurs.
+Introduce a periodic cleanup job for archived monitors (optional)	separate service file (outside scope)	Keeps storage lean without impacting real‑time routes.
+These changes are non‑breaking, require only index creation (no schema redesign), and will immediately improve query performance, data‑retention safety, and overall scalability of the single‑server MERN application.
+
+2m 16s · 29k tokens · 4 tools

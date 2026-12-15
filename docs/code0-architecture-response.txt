@@ -1,0 +1,41 @@
+Based on my review of the complete APIWatch project, here are my findings:
+Architectural Weaknesses
+1. Single-process architecture (server/src/server.js, server/src/app.js): The entire application runs as one Node.js process handling the Express API, scheduler, lab simulator, and health checks. This creates a single point of failure—if the server crashes or hits an unhandled exception, all monitoring stops immediately. There's no graceful degradation or circuit breaking.
+1. In-process rate limiting only (server/src/app.js lines 33-37): The rate limiter is purely in-memory (express-rate-limit), with a 300 requests per 60 seconds cap. This doesn't work across multiple instances and allows burst bypass. The scheduler enforces a concurrent check limit of 5 (server/src/services/scheduler.service.js line 29), but this is also in-memory.
+1. Synchronous-critical operations (server/src/services/scheduler.service.js): The scheduler's tick() function performs Monitor.find() queries on every 5-second scan without connection pooling optimization. The locked() and withSlot() patterns create contention but don't scale.
+1. No separation of concerns between demo/lab and production (server/src/bootstrap.js lines 31-32): The scheduler, lab, and API share the same process with conditional logic (if (cfg.demo)), making it difficult to test production features independently.
+Unnecessary Code Duplication
+1. URL validation logic duplicated (server/src/services/targets.js lines 14-98 vs server/src/validators/index.js lines 26-28): Both publicTarget() and checkTarget() validate URLs similarly, and the zod schemas in validators duplicate validation logic that already exists in the services layer.
+1. Error handling patterns repeated (server/src/utils/errors.js vs throughout routes/services): The HttpError class and handleError middleware exist, but many places throw raw Errors or don't use the centralized handler. For example, scheduler.service.js line 20 throws HttpError(409, ...) directly instead of using a consistent pattern.
+1. Rate limit configuration duplicated (server/src/app.js lines 17-26 vs server/src/config/env.js): Rate limit amounts and windows are hardcoded in app.js rather than being configurable.
+1. Monitor ownership checks (server/src/routes/monitors.js lines 17-19, server/src/routes/reports.js lines 8-11): The owned() function and ownership validation appear in multiple route files with slight variations.
+Performance Bottlenecks
+1. Frequent MongoDB queries in scheduler (server/src/services/scheduler.service.js lines 92-105): The tick() function runs every 5 seconds and queries for due monitors without any caching. With many monitors, this becomes expensive.
+1. No response caching for API endpoints (server/src/app.js): Analytics dashboard and monitor lists are fetched on every request with no caching layer. The analytics aggregation in analytics.service.js lines 30-63 performs multiple MongoDB aggregations per request.
+1. DNS lookup on every check (server/src/services/targets.js lines 57-66): safeLookup() performs DNS resolution on every HTTP check through the Undici connector, adding latency. The comment acknowledges this avoids "a second, unchecked lookup" but the pattern still adds overhead.
+1. Check result TTL not enforced in scheduler (server/src/services/scheduler.service.js line 94): Checks have a 30-day TTL via Mongoose schema (models/index.js line 54), but the scheduler doesn't clean up expired checks—relying only on the TTL index.
+1. Large result sets without pagination limits (server/src/routes/reports.js lines 23-34): The analytics endpoint returns all monitors' recent checks without limit, potentially returning massive datasets.
+Missing Error Handling
+1. Incomplete error classification (server/src/services/healthCheck.service.js lines 56-57): checkHttp() returns errorType but some network errors may not be properly categorized. The classifyNetwork() function has coverage gaps for edge case codes.
+1. Transaction failure recovery limited (server/src/services/incident.service.js lines 88-99): The persist() function retries only 3 times with basic exponential backoff (100ms, 400ms, 800ms). MongoDB transaction failures (lock contention, network issues) may need more sophisticated handling.
+1. No graceful degradation on DB failure (server/src/app.js lines 43-50): The health check pings MongoDB but doesn't handle the case where the database is available but unresponsive. The mongoose.connection.readyState check is insufficient.
+1. Missing validation on monitor edit (server/src/routes/monitors.js lines 93-100): When editing a monitor with a new expectedStatus, only incidentOpen check exists—but what about when incidents are in different states? The logic could miss edge cases.
+1. No input sanitization on some fields: The createFromUrl and create validators exist, but some route handlers may bypass them or have gaps (e.g., the quick-check endpoint in app.js line 66-67 uses quickCheck.parse() but then passes raw settings to validateThreshold()).
+Recommended Improvements
+1. Implement circuit breaker pattern for external HTTP calls using a library like opossum or custom implementation with failure thresholds and open/half-open states.
+1. Add Redis caching for:
+2. Monitor configurations (read-heavy, write-rare)
+3. Recent check results for analytics
+4. Rate limit counters for distributed scaling
+1. Introduce background job queue (BullMQ, Agenda, or similar) for health checks instead of the in-memory scheduler. This would allow:
+2. Horizontal scaling across multiple instances
+3. Persistent check history
+4. Better error handling and retry queues
+1. Refactor URL validation to consolidate publicTarget(), checkTarget(), and validator schemas into a single source of truth.
+1. Add comprehensive logging with structured JSON output, correlation IDs for request tracing, and proper log levels.
+1. Implement connection pooling and optimize MongoDB queries—add projection fields, use lean() appropriately, and consider read preferences for replica sets.
+1. Add health check endpoints beyond the basic /api/health to monitor component status (scheduler, database, external services).
+1. Implement proper transaction error handling with better retry logic and circuit breaking for MongoDB operations.
+1. Add monitoring/metrics endpoint exposing scheduler status, concurrent check count, and error rates.
+1. Separate lab/demo configuration from production code more cleanly, possibly through feature flags or separate entry points.
+Would you like me to elaborate on any of these areas or create a detailed implementation plan for specific improvements?
