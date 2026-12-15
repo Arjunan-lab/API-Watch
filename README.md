@@ -1,5 +1,15 @@
 # APIWatch
 
+<p align="center">
+  <a href="https://api-watch-arjunan.onrender.com/">
+    <img src="https://img.shields.io/badge/OPEN%20LIVE%20DEMO-APIWATCH-39E6B5?style=for-the-badge&amp;logo=render&amp;logoColor=39E6B5&amp;labelColor=101924" alt="Open the APIWatch live demo on Render" width="360">
+  </a>
+</p>
+
+<h3 align="center"><a href="https://api-watch-arjunan.onrender.com/">https://api-watch-arjunan.onrender.com</a></h3>
+
+<p align="center">The first visit may take about a minute while the free Render service wakes up.</p>
+
 **Detect. Diagnose. Recover.**
 
 APIWatch checks public HTTPS endpoints, measures response times and groups consecutive failures into one incident. Try a URL once or save it for continuous monitoring. The Failure Lab lets you reproduce an outage on your own computer.
