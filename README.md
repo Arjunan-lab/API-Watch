@@ -4,6 +4,10 @@
 
 APIWatch checks public HTTPS endpoints, measures response times and groups consecutive failures into one incident. Try a URL once or save it for continuous monitoring. The Failure Lab lets you reproduce an outage on your own computer.
 
+**[Watch or download the APIWatch demo (MP4, 2 min 50 sec)](https://github.com/Arjunan-lab/API-Watch/raw/refs/heads/main/docs/APIWatch-Demo.mp4)**
+
+The [recorded walkthrough](docs/APIWatch-Demo.mp4) shows a live GitHub Status check, continuous monitoring, a simulated outage and recovery, analytics, and the CodeZero reviews. It includes English narration and captions.
+
 ![APIWatch after a lab outage and recovery](docs/screenshots/overview.png)
 
 ## Run on Windows
