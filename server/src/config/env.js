@@ -4,6 +4,8 @@ import { publicTarget } from '../services/targets.js'
 const port = z.coerce.number().int().min(1024).max(65535)
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  HOST: z.enum(['127.0.0.1', '0.0.0.0']).default('127.0.0.1'),
+  RENDER: z.string().optional(),
   PORT: port.default(4000),
   DEMO_PORT: port.default(4100),
   CLIENT_ORIGIN: z
@@ -21,7 +23,11 @@ export function approvedTarget(str) {
   return publicTarget(str)
 }
 export function readConfig(env) {
-  const result = schema.safeParse(env)
+  const onRender = env.NODE_ENV === 'production' && env.RENDER === 'true'
+  const result = schema.safeParse({
+    ...env,
+    CLIENT_ORIGIN: env.CLIENT_ORIGIN ?? (onRender ? env.RENDER_EXTERNAL_URL : undefined),
+  })
   if (!result.success)
     throw Error('Invalid settings for ' + result.error.issues.map((i) => i.path.join('.')).join(', '))
   const cfg = result.data

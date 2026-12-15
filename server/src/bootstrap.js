@@ -30,11 +30,11 @@ export async function start(env, cleanup = async () => {}) {
     const lab = createLab()
     jobs = scheduler(cfg)
     if (cfg.demo) simulator = await listen(lab.app, cfg.DEMO_PORT)
-    api = await listen(createApp(cfg, jobs, lab), cfg.PORT)
+    api = await listen(createApp(cfg, jobs, lab), cfg.PORT, cfg.HOST)
     jobs.start()
     process.once('SIGINT', stop)
     process.once('SIGTERM', stop)
-    console.log('APIWatch ready at http://127.0.0.1:' + cfg.PORT)
+    console.log('APIWatch ready at http://' + cfg.HOST + ':' + cfg.PORT)
     return stop
   } catch (e) {
     console.error(

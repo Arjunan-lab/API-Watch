@@ -28,6 +28,8 @@ const limit = (amount, windowMs) =>
 export function createApp(config, jobs, lab) {
   const app = express()
   const credentials = auth(config)
+  // Trust only the nearest proxy on Render so client rate limits stay separate.
+  if (config.NODE_ENV === 'production' && config.RENDER === 'true') app.set('trust proxy', 1)
   app.disable('x-powered-by')
   app.use(helmet({ contentSecurityPolicy: { directives: { upgradeInsecureRequests: null } } }))
   app.use(
