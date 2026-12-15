@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "test": "vitest run",
+    "test": "vitest run --no-file-parallelism",
     "benchmark": "node scripts/analytics-benchmark.js",
     "local": "node scripts/local.js"
   },
